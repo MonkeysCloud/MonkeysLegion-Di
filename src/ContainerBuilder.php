@@ -46,11 +46,27 @@ final class ContainerBuilder
     /**
      * Merge an array of definitions.
      *
+     * By default the merge is **first-definition-wins**: keys already
+     * present in the builder are preserved and only new keys from $defs
+     * are added. This protects framework/provider definitions from being
+     * silently clobbered by later calls.
+     *
+     * Pass $override = true to switch to **last-definition-wins** semantics,
+     * allowing application-level configuration (e.g. config/app.php) to
+     * replace provider definitions in bulk.
+     *
      * @param array<string, callable|object> $defs
+     * @param bool                           $override When true, entries in $defs overwrite existing keys.
      */
-    public function addDefinitions(array $defs): self
+    public function addDefinitions(array $defs, bool $override = false): self
     {
-        $this->definitions += $defs;
+        if ($override) {
+            // Last-definition-wins: new entries replace existing ones.
+            $this->definitions = array_merge($this->definitions, $defs);
+        } else {
+            // First-definition-wins (default): existing keys are preserved.
+            $this->definitions += $defs;
+        }
         return $this;
     }
 

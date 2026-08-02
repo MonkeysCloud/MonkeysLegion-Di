@@ -42,13 +42,80 @@ class ContainerBuilderTest extends TestCase
         $builder->addDefinitions([
             'foo' => fn() => 'first',
         ]);
-        // += does not overwrite existing keys
+        // += does not overwrite existing keys (first-definition-wins, default)
         $builder->addDefinitions([
             'foo' => fn() => 'second',
         ]);
 
         $container = $builder->build();
         $this->assertSame('first', $container->get('foo'));
+    }
+
+    #[Test]
+    public function add_definitions_with_override_replaces_existing(): void
+    {
+        $builder = new ContainerBuilder();
+        $builder->addDefinitions([
+            'foo' => fn() => 'first',
+        ]);
+        // $override = true switches to last-definition-wins
+        $builder->addDefinitions([
+            'foo' => fn() => 'second',
+        ], true);
+
+        $container = $builder->build();
+        $this->assertSame('second', $container->get('foo'));
+    }
+
+    #[Test]
+    public function add_definitions_override_preserves_unrelated_keys(): void
+    {
+        $builder = new ContainerBuilder();
+        $builder->addDefinitions([
+            'foo' => fn() => 'first-foo',
+            'bar' => fn() => 'first-bar',
+        ]);
+        // Override only 'foo'; 'bar' must remain untouched
+        $builder->addDefinitions([
+            'foo' => fn() => 'second-foo',
+            'baz' => fn() => 'new-baz',
+        ], true);
+
+        $container = $builder->build();
+        $this->assertSame('second-foo', $container->get('foo'));
+        $this->assertSame('first-bar', $container->get('bar'));
+        $this->assertSame('new-baz', $container->get('baz'));
+    }
+
+    #[Test]
+    public function set_overrides_add_definitions(): void
+    {
+        $builder = new ContainerBuilder();
+        $builder->addDefinitions([
+            'foo' => fn() => 'first',
+        ]);
+        // set() is always last-definition-wins, even after addDefinitions()
+        $builder->set('foo', fn() => 'second');
+
+        $container = $builder->build();
+        $this->assertSame('second', $container->get('foo'));
+    }
+
+    #[Test]
+    public function bind_takes_precedence_over_definition(): void
+    {
+        // A definition (factory) is registered for the concrete class,
+        // but a bind() redirect is checked first by get(), so it wins.
+        $builder = new ContainerBuilder();
+        $builder->addDefinitions([
+            StubInterface::class => fn() => new StubConcrete(),
+        ]);
+        $builder->bind(StubInterface::class, StubConcreteAlt::class);
+
+        $container = $builder->build();
+        $obj = $container->get(StubInterface::class);
+        $this->assertInstanceOf(StubConcreteAlt::class, $obj);
+        $this->assertSame('alt', $obj->value());
     }
 
     #[Test]

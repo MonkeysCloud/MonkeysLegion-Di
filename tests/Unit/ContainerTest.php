@@ -385,6 +385,21 @@ class ContainerTest extends TestCase
         $this->assertInstanceOf(StubConcrete::class, $obj->dep);
     }
 
+    #[Test]
+    public function bind_overrides_existing_definition(): void
+    {
+        // A definition is already registered for the interface, but a
+        // runtime bind() redirect is checked first by get(), so it wins.
+        $c = new Container([
+            StubInterface::class => fn() => new StubConcrete(),
+        ]);
+        $c->bind(StubInterface::class, StubConcreteAlt::class);
+
+        $obj = $c->get(StubInterface::class);
+        $this->assertInstanceOf(StubConcreteAlt::class, $obj);
+        $this->assertSame('alt', $obj->value());
+    }
+
     /* -----------------------------------------------------------------
      *  reset() — testing support (v1.1)
      * --------------------------------------------------------------- */
