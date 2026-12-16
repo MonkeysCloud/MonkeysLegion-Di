@@ -165,6 +165,56 @@ $builder
 $container = $builder->build();
 ```
 
+### Request scopes (opt-in)
+
+Declare request-owned IDs on the root **before resolving any services**. Each scope
+receives its own inputs, autowires declared concrete services, and evaluates declared
+factories at most once per scope. Non-scoped IDs (including unregistered concrete IDs
+resolved by `get()`) are resolved on the root, even on their first lookup. A root
+factory receives the root, not the scope that requested it.
+
+```php
+use MonkeysLegion\DI\ContainerBuilder;
+use Psr\Container\ContainerInterface;
+use Psr\Http\Message\ServerRequestInterface;
+
+$root = (new ContainerBuilder())
+    ->scoped(ServerRequestInterface::class) // supplied by the request boundary
+    ->scoped('request.locale', static fn(ContainerInterface $c) =>
+        $c->get(ServerRequestInterface::class)->getAttribute('locale', 'en'))
+    ->scoped(RequestHandler::class)       // application class, autowired in the scope
+    ->build();
+
+$scope = $root->createScope([ServerRequestInterface::class => $request]);
+try {
+    $response = $scope->get(RequestHandler::class)->handle($request);
+} finally {
+    $scope->close();
+}
+```
+
+- Seed only declared, canonical IDs. Aliases and interface bindings that lead to
+  a scoped ID resolve the same value. An unseeded ID with neither a factory nor
+  an autowirable class is unavailable in that scope. A scoped declaration takes
+  precedence over any ordinary root definition for that ID.
+- The child is never installed as the global container. `close()` is idempotent,
+  drops the child's references, and prevents further resolution. It does not close
+  external resources, reset the root, or revoke values held by the caller. Keep the
+  scope open through any work (including streaming) that still needs its state.
+- Configure lifetimes on the root, not on the child. Scoped services use their
+  seed, scoped factory, or eager autowiring; normal root extenders and lifecycle
+  attributes do not change scoped construction. Use a scoped factory if special
+  construction is needed. `make()` is uncached; use `get()` for declared scoped IDs.
+- Root lookups of scoped IDs fail with a lifetime error, including lookups made
+  by root factories and by autowiring. The dumper rejects scoped lookups in the
+  constructor factories it actually emits; it does not validate the entire runtime
+  dependency graph or inspect arbitrary callback bodies, captured values, or globals.
+  Apply the same scoped registrations when loading a compiled container; the cache
+  never stores scoped definitions or request values.
+- This package does not open a scope for framework requests. A host must seed each
+  scope, resolve request consumers from it, and close it at the request boundary.
+  Existing globals and stateful root services still require separate auditing.
+
 ### Compiled Container (Production)
 
 Pre-compile the container for faster boot times in production:

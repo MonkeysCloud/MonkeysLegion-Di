@@ -49,7 +49,7 @@ class Container implements ContainerInterface
     // ── Properties ─────────────────────────────────────────────────
 
     /** @var array<string, callable|object> */
-    protected array $definitions;
+    protected array $definitions = [];
 
     /** @var array<string, object> Resolved singletons. */
     protected array $instances = [];
@@ -83,6 +83,15 @@ class Container implements ContainerInterface
 
     private static ?self $instance = null;
 
+    /** @var array<string, ?callable> IDs owned by request scopes, never by the root cache. */
+    private array $scoped = [];
+
+    private ?self $scopeRoot = null;
+    private bool $scopeClosed = false;
+
+    /** @var array<string, mixed> */
+    private array $scopeValues = [];
+
     // ── Constructor ────────────────────────────────────────────────
 
     /**
@@ -100,6 +109,7 @@ class Container implements ContainerInterface
 
     public static function setInstance(self $container): void
     {
+        $container->assertRoot();
         self::$instance = $container;
     }
 
@@ -119,10 +129,139 @@ class Container implements ContainerInterface
         self::$instance = null;
     }
 
+    // ── Request scopes ─────────────────────────────────────────────
+
+    /**
+     * Declare a request-owned ID at bootstrap. Without a factory, concrete
+     * classes are autowired and other IDs require a value when opening a scope.
+     * A declaration takes precedence over a root definition for the same ID.
+     */
+    public function scoped(string $id, ?callable $factory = null): void
+    {
+        $this->assertRoot();
+        if (self::isContainerId($id)) {
+            throw new ServiceResolveException("Cannot register container ID \"{$id}\" as request-scoped");
+        }
+
+        $this->scoped[$id] = $factory;
+        unset($this->instances[$id]);
+    }
+
+    /** @param array<string, mixed> $values Initial values for declared, canonical scoped IDs. */
+    public function createScope(array $values = []): RequestScope
+    {
+        $this->assertRoot();
+        return new RequestScope($this, $values);
+    }
+
+    /** @param array<string, mixed> $values */
+    final protected function initializeScope(self $root, array $values): void
+    {
+        $this->assertRoot();
+        $root->assertRoot();
+        foreach ($values as $id => $_) {
+            if (!array_key_exists($id, $root->scoped)) {
+                throw new ServiceResolveException("Cannot seed undeclared request-scoped service \"{$id}\"");
+            }
+        }
+        $this->scopeRoot = $root;
+        $this->scopeValues = $values;
+    }
+
+    final protected function closeScope(): void
+    {
+        if ($this->resolvingStack !== []) {
+            throw new ServiceResolveException('Cannot close a request scope during service resolution');
+        }
+        $this->scopeClosed = true;
+        $this->scopeRoot = null;
+        $this->scopeValues = [];
+    }
+
+    /** @internal Used by the dumper to check generated root factory lookups. */
+    public function isScoped(string $id): bool
+    {
+        $this->assertOpen();
+        return ($this->scopeRoot ?? $this)->scopedTarget($id) !== null;
+    }
+
+    private function scopedTarget(string $id): ?string
+    {
+        if ($this->scoped === []) {
+            return null;
+        }
+        $seen = [];
+        while (!isset($seen[$id])) {
+            if (array_key_exists($id, $this->scoped)) {
+                return $id;
+            }
+            $next = $this->aliases[$id] ?? $this->bindings[$id] ?? null;
+            if ($next === null) {
+                break;
+            }
+            $seen[$id] = true;
+            $id = $next;
+        }
+        return null;
+    }
+
+    private function resolveScoped(string $id): mixed
+    {
+        if (array_key_exists($id, $this->scopeValues)) {
+            return $this->scopeValues[$id];
+        }
+        $factory = $this->scopeRoot->scoped[$id];
+        if ($factory !== null) {
+            $value = $this->resolveDefinition($id, $factory);
+        } elseif ($this->canAutoWire($id)) {
+            $value = $this->autoWire($id);
+        } else {
+            throw new ServiceNotFoundException("Request-scoped service \"{$id}\" needs a value in this scope");
+        }
+
+        return $this->scopeValues[$id] = $value;
+    }
+
+    private function assertOpen(): void
+    {
+        if ($this->scopeClosed) {
+            throw new ServiceResolveException('Request scope is closed');
+        }
+    }
+
+    private function assertRoot(): void
+    {
+        $this->assertOpen();
+        if ($this->scopeRoot !== null) {
+            throw new ServiceResolveException('This operation is only available on the root container');
+        }
+    }
+
+    private static function isContainerId(string $id): bool
+    {
+        return $id === PsrContainerInterface::class || $id === ContainerInterface::class
+            || $id === self::class || $id === RequestScope::class;
+    }
+
     // ── PSR-11 API ─────────────────────────────────────────────────
 
     public function has(string $id): bool
     {
+        if ($this->scopeClosed) {
+            return false;
+        }
+        if ($this->scopeRoot !== null) {
+            $target = $this->scopeRoot->scopedTarget($id);
+            if ($target !== null) {
+                return array_key_exists($target, $this->scopeValues)
+                    || $this->scopeRoot->scoped[$target] !== null
+                    || $this->canAutoWire($target);
+            }
+            return self::isContainerId($id) || $this->scopeRoot->has($id);
+        }
+        if ($id === RequestScope::class || array_key_exists($id, $this->scoped)) {
+            return true; // Known ID, but resolving it at the root is a lifetime error.
+        }
         if (isset($this->instances[$id])
             || array_key_exists($id, $this->definitions)
             || isset($this->bindings[$id])) {
@@ -134,6 +273,11 @@ class Container implements ContainerInterface
             return $this->has($this->aliases[$id]);
         }
 
+        return $this->canAutoWire($id);
+    }
+
+    private function canAutoWire(string $id): bool
+    {
         if (!class_exists($id)) {
             return false;
         }
@@ -148,6 +292,18 @@ class Container implements ContainerInterface
 
     public function get(string $id): mixed
     {
+        $this->assertOpen();
+        if ($this->scopeRoot !== null) {
+            if (self::isContainerId($id)) {
+                return $this;
+            }
+            $target = $this->scopeRoot->scopedTarget($id);
+            return $target !== null ? $this->resolveScoped($target) : $this->scopeRoot->get($id);
+        }
+        if ($id === RequestScope::class || $this->scopedTarget($id) !== null) {
+            throw new ServiceResolveException("Cannot resolve request-scoped service \"{$id}\" from the root container");
+        }
+
         // 1. Already resolved singleton
         if (isset($this->instances[$id])) {
             return $this->instances[$id];
@@ -212,6 +368,7 @@ class Container implements ContainerInterface
      */
     public function set(string $id, callable|object $definition): void
     {
+        $this->assertRoot();
         $this->definitions[$id] = $definition;
         unset($this->instances[$id]);
     }
@@ -224,6 +381,7 @@ class Container implements ContainerInterface
      */
     public function bind(string $abstract, string $concrete): void
     {
+        $this->assertRoot();
         $this->bindings[$abstract] = $concrete;
         unset($this->instances[$abstract]);
     }
@@ -239,6 +397,7 @@ class Container implements ContainerInterface
      */
     public function contextual(string $consumer, string $abstract, string|callable $concrete): void
     {
+        $this->assertRoot();
         $this->contextualBindings[$consumer][$abstract] = $concrete;
     }
 
@@ -247,6 +406,7 @@ class Container implements ContainerInterface
      */
     public function alias(string $alias, string $id): void
     {
+        $this->assertRoot();
         $this->aliases[$alias] = $id;
         unset($this->instances[$alias]);
     }
@@ -259,6 +419,7 @@ class Container implements ContainerInterface
      */
     public function tag(string $id, string|array $tags): void
     {
+        $this->assertRoot();
         foreach ((array) $tags as $tag) {
             $this->tags[$tag][] = $id;
         }
@@ -269,6 +430,7 @@ class Container implements ContainerInterface
      */
     public function transient(string $id): void
     {
+        $this->assertRoot();
         $this->transients[$id] = true;
         unset($this->instances[$id]);
     }
@@ -291,6 +453,7 @@ class Container implements ContainerInterface
      */
     public function extend(string $id, callable $extender): void
     {
+        $this->assertRoot();
         // Already a cached singleton — apply immediately and update cache.
         if (isset($this->instances[$id])) {
             $this->instances[$id] = $this->invokeFlexible($extender, $this->instances[$id]);
@@ -308,8 +471,9 @@ class Container implements ContainerInterface
      */
     public function getTagged(string $tag): array
     {
+        $this->assertOpen();
         $services = [];
-        foreach ($this->tags[$tag] ?? [] as $id) {
+        foreach (($this->scopeRoot ?? $this)->tags[$tag] ?? [] as $id) {
             $services[] = $this->get($id);
         }
 
@@ -326,6 +490,10 @@ class Container implements ContainerInterface
      */
     public function make(string $class, array $params = []): object
     {
+        $this->assertOpen();
+        if ($class === RequestScope::class || $this->isScoped($class)) {
+            throw new ServiceResolveException("Use get() to resolve request-scoped service \"{$class}\"");
+        }
         return $this->autoWire($class, $params);
     }
 
@@ -343,6 +511,7 @@ class Container implements ContainerInterface
      */
     public function call(callable|array $callable, array $params = []): mixed
     {
+        $this->assertOpen();
         if (is_array($callable) && count($callable) === 2) {
             [$target, $method] = $callable;
 
@@ -389,6 +558,7 @@ class Container implements ContainerInterface
      */
     public function reset(): void
     {
+        $this->assertRoot();
         $this->instances = [
             PsrContainerInterface::class => $this,
             ContainerInterface::class    => $this,
@@ -512,6 +682,10 @@ class Container implements ContainerInterface
      */
     private function autoWire(string $class, array $params = []): object
     {
+        $this->assertOpen();
+        if ($this->scopeRoot === null && $this->scopedTarget($class) !== null) {
+            throw new ServiceResolveException("Cannot autowire request-scoped service \"{$class}\" from the root container");
+        }
         $meta = $this->getReflectionMeta($class);
         $ref  = $meta['ref'];
 
@@ -570,7 +744,7 @@ class Container implements ContainerInterface
             }
 
             // Detect #[Decorator(decorates)]
-            if (isset($meta['attrs']['decorator'])) {
+            if ($this->scopeRoot === null && isset($meta['attrs']['decorator'])) {
                 $this->applyDecorator($class, $meta['attrs']['decorator']);
             }
 
@@ -741,14 +915,14 @@ class Container implements ContainerInterface
         $id = $type->getName();
 
         // Self-injection
-        if ($id === PsrContainerInterface::class || $id === ContainerInterface::class || $id === self::class) {
-            return $this;
+        if (self::isContainerId($id)) {
+            return $id === RequestScope::class ? $this->get($id) : $this;
         }
 
         if (!$type->isBuiltin()) {
             // Check contextual binding first
-            if (isset($this->contextualBindings[$class][$id])) {
-                $contextual = $this->contextualBindings[$class][$id];
+            $contextual = ($this->scopeRoot ?? $this)->contextualBindings[$class][$id] ?? null;
+            if ($contextual !== null) {
                 if (is_callable($contextual)) {
                     /** @var callable $contextual */
                     return $this->invokeFactory($contextual);
@@ -757,13 +931,10 @@ class Container implements ContainerInterface
                 return $this->get($contextual);
             }
 
-            // Check #[Lazy] on the target class itself
-            if (!$isLazy && $this->isClassLazy($id)) {
-                $isLazy = true;
-            }
-
-            // Lazy proxy — resolve bound concrete for interfaces
-            if ($isLazy && $this->has($id)) {
+            // Only the root creates proxies. Scoped wiring uses get() so it
+            // cannot bypass either scope ownership or the root's caches.
+            if ($this->scopeRoot === null && !$this->isScoped($id)
+                && ($isLazy || $this->isClassLazy($id)) && $this->has($id)) {
                 $proxyTarget = isset($this->bindings[$id]) ? $this->bindings[$id] : $id;
                 if (class_exists($proxyTarget) && (new ReflectionClass($proxyTarget))->isInstantiable()) {
                     return $this->createLazyProxy($proxyTarget);
@@ -797,8 +968,8 @@ class Container implements ContainerInterface
                 $id = $inner->getName();
 
                 // Check contextual binding
-                if (isset($this->contextualBindings[$class][$id])) {
-                    $contextual = $this->contextualBindings[$class][$id];
+                $contextual = ($this->scopeRoot ?? $this)->contextualBindings[$class][$id] ?? null;
+                if ($contextual !== null) {
                     if (is_callable($contextual)) {
                         /** @var callable $contextual */
                         return $this->invokeFactory($contextual);
@@ -853,8 +1024,8 @@ class Container implements ContainerInterface
             if ($type instanceof ReflectionNamedType && !$type->isBuiltin()) {
                 $id = $type->getName();
 
-                if ($id === PsrContainerInterface::class || $id === ContainerInterface::class || $id === self::class) {
-                    $args[] = $this;
+                if (self::isContainerId($id)) {
+                    $args[] = $id === RequestScope::class ? $this->get($id) : $this;
                     continue;
                 }
 
