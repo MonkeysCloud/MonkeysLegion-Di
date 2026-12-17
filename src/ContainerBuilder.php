@@ -39,6 +39,9 @@ final class ContainerBuilder
     /** @var array<string, list<callable>> Service extensions to apply after build. */
     private array $extensions = [];
 
+    /** @var array<string, ?callable> */
+    private array $scoped = [];
+
     private ?string $compilationDir = null;
 
     // ── Definitions ────────────────────────────────────────────────
@@ -124,6 +127,13 @@ final class ContainerBuilder
     public function transient(string $id): self
     {
         $this->transients[] = $id;
+        return $this;
+    }
+
+    /** Register an ID whose value belongs to each request scope, not the root. */
+    public function scoped(string $id, ?callable $factory = null): self
+    {
+        $this->scoped[$id] = $factory;
         return $this;
     }
 
@@ -234,6 +244,10 @@ final class ContainerBuilder
             foreach ($extenders as $extender) {
                 $container->extend($id, $extender);
             }
+        }
+
+        foreach ($this->scoped as $id => $factory) {
+            $container->scoped($id, $factory);
         }
 
         // Set the global instance

@@ -33,10 +33,13 @@ final class ContainerDumper
      * @param Container $container  The container to dump
      * @param string    $outputPath Target file path
      *
-     * @throws ServiceResolveException If the file cannot be written
+     * @throws ServiceResolveException If an emitted root factory depends on a scoped service or writing fails
      */
     public function dump(Container $container, string $outputPath): void
     {
+        if ($container instanceof RequestScope) {
+            throw new ServiceResolveException('Only the root container can be dumped');
+        }
         $definitions = $container->getDefinitions();
 
         $lines = [];
@@ -53,7 +56,10 @@ final class ContainerDumper
         $lines[] = 'return [';
 
         foreach ($definitions as $id => $definition) {
-            $entry = $this->exportDefinition($id, $definition);
+            if ($container->isScoped($id)) {
+                continue;
+            }
+            $entry = $this->exportDefinition($container, $id, $definition);
             if ($entry !== null) {
                 $lines[] = $entry;
             }
@@ -92,7 +98,7 @@ final class ContainerDumper
      * Returns null if the definition cannot be meaningfully compiled
      * (e.g. non-class alias with an unserializable closure).
      */
-    private function exportDefinition(string $id, callable|object $definition): ?string
+    private function exportDefinition(Container $container, string $id, callable|object $definition): ?string
     {
         $escapedId = addslashes($id);
 
@@ -108,7 +114,7 @@ final class ContainerDumper
         // so we generate constructor auto-wiring code. This is intentional: the
         // compiled container trades custom factory logic for startup speed.
         if (class_exists($id)) {
-            $factory = $this->generateClassFactory($id);
+            $factory = $this->generateClassFactory($container, $id);
             if ($factory !== null) {
                 return "    '{$escapedId}' => {$factory},";
             }
@@ -128,7 +134,7 @@ final class ContainerDumper
      * Inspects the constructor to resolve parameter types, producing code like:
      *   static fn(\Psr\Container\ContainerInterface $c) => new Foo($c->get(Bar::class), 42)
      */
-    private function generateClassFactory(string $class): ?string
+    private function generateClassFactory(Container $container, string $class): ?string
     {
         try {
             $ref = new ReflectionClass($class);
@@ -143,17 +149,28 @@ final class ContainerDumper
             }
 
             $args = [];
+            $dependencies = [];
             foreach ($ctor->getParameters() as $param) {
                 $type = $param->getType();
 
                 if ($type instanceof ReflectionNamedType && !$type->isBuiltin()) {
                     $typeName = $type->getName();
+                    $dependencies[] = $typeName;
                     $args[] = "\$c->get(\\{$typeName}::class)";
                 } elseif ($param->isDefaultValueAvailable()) {
                     $args[] = var_export($param->getDefaultValue(), true);
                 } else {
                     // Can't resolve this parameter at compile time
                     return null;
+                }
+            }
+
+            // Validate the lookups in factories we actually emit, not opaque PHP callbacks.
+            foreach ($dependencies as $id) {
+                if ($id === RequestScope::class || $container->isScoped($id)) {
+                    throw new ServiceResolveException(
+                        "Cannot compile root service \"{$class}\": it depends on request-scoped service \"{$id}\"",
+                    );
                 }
             }
 
